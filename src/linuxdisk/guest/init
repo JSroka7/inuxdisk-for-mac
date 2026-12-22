@@ -1,0 +1,183 @@
+#!/bin/sh
+# PID 1 of the helper VM: mounts /dev/vdb read-only and shares it over SMB.
+#
+# Control channel, one message per line:
+#   Mac -> VM   SMB password, share name, then LUKS passphrases on request, STOP
+#   VM -> Mac   FILESYSTEM type, WARNING text, ERROR text, PASSPHRASE, READY, BYE
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+DISK=/dev/vdb
+SHARE_ROOT=/srv/disk
+SMB_CONF=/etc/samba/smb.conf
+ERRORS=/tmp/errors
+
+mounted=0
+crypt_count=0
+last_error="no filesystem found"
+
+send() {
+    echo "$*" >&3
+    echo "linuxdisk: $*"
+}
+
+receive() {
+    # Reads return EOF while no client is connected, so keep trying.
+    while ! IFS= read -r REPLY <&3; do sleep 0.2; done
+}
+
+warn() {
+    last_error=$*
+    send "WARNING $*"
+}
+
+fail() {
+    send "ERROR $*"
+    sleep 1 # let the message reach the Mac
+    poweroff -f
+}
+
+error_text() {
+    tr '\n' ' ' <"$ERRORS"
+}
+
+prepare_system() {
+    # The initramfs may have mounted some of these already.
+    mount -o remount,rw / # changes are discarded on shutdown
+    mount -t proc proc /proc
+    mount -t sysfs sysfs /sys
+    mount -t devtmpfs devtmpfs /dev
+    mkdir -p /dev/pts
+    mount -t devpts devpts /dev/pts
+    mount -t tmpfs tmpfs /run
+    mount -t tmpfs tmpfs /tmp
+    mkdir -p /run/lock /run/lvm /run/cryptsetup /run/samba "$SHARE_ROOT"
+    for module in virtio_console virtio_net dm_mod dm_crypt; do modprobe "$module"; done
+    mdev -s
+} 2>/dev/null
+
+open_control_channel() {
+    for _ in $(seq 50); do
+        for port in /sys/class/virtio-ports/*; do
+            if [ "$(cat "$port/name" 2>/dev/null)" = linuxdisk ] && [ -e "/dev/${port##*/}" ]; then
+                exec 3<>"/dev/${port##*/}"
+                return
+            fi
+        done
+        sleep 0.1
+        mdev -s
+    done
+    echo "linuxdisk: control channel not found"
+    poweroff -f
+}
+
+mount_filesystem() {
+    local device=$1 type=$2 target=$3 options
+
+    # Skip journal replay: it would need to write to the disk.
+    case $type in
+        ext3 | ext4) options=ro,noload ;;
+        xfs) options=ro,norecovery,nouuid ;;
+        btrfs) options=ro,rescue=nologreplay ;;
+        f2fs) options=ro,norecovery ;;
+        *) options=ro ;;
+    esac
+    modprobe "$type" 2>/dev/null
+    mkdir -p "$target"
+    if mount -t "$type" -o "$options,nosuid,nodev,noexec" "$device" "$target" 2>"$ERRORS"; then
+        mounted=$((mounted + 1))
+        send "FILESYSTEM $type"
+    else
+        warn "cannot mount $type: $(error_text)"
+    fi
+}
+
+open_luks() {
+    local device=$1 target=$2 name
+
+    crypt_count=$((crypt_count + 1))
+    name=crypt$crypt_count
+    for _ in 1 2 3; do
+        send PASSPHRASE
+        receive
+        if printf %s "$REPLY" | cryptsetup open --readonly --key-file=- "$device" "$name"; then
+            REPLY=
+            open_device "/dev/mapper/$name" "$target"
+            return
+        fi
+        warn "wrong passphrase"
+    done
+}
+
+open_lvm() {
+    local device=$1 group volume
+
+    group=$(pvs --noheadings -o vg_name "$device" | tr -d ' ')
+    vgchange -ay --sysinit "$group"
+    vgmknodes
+    for volume in $(lvs --noheadings -o lv_name "$group"); do
+        open_device "/dev/$group/$volume" "$SHARE_ROOT/$volume"
+    done
+}
+
+open_raid() {
+    mdadm --assemble --readonly --run /dev/md0 "$1"
+    open_device /dev/md0 "$2"
+}
+
+# Mounts whatever is on a device, unwrapping LUKS, LVM and RAID layers.
+open_device() {
+    local type
+
+    type=$(blkid -p -o value -s TYPE "$1")
+    case $type in
+        '') warn "unrecognized partition contents" ;;
+        swap) warn "skipping swap space" ;;
+        crypto_LUKS) open_luks "$1" "$2" ;;
+        LVM2_member) open_lvm "$1" ;;
+        linux_raid_member) open_raid "$1" "$2" ;;
+        *) mount_filesystem "$1" "$type" "$2" ;;
+    esac
+}
+
+start_samba() {
+    local password=$1 share=$2
+
+    ip link set lo up
+    ip link set eth0 up
+    ip addr add 10.0.2.15/24 dev eth0
+    # Samba stalls on DNS lookups unless it can resolve its own name.
+    hostname "$share"
+    echo "127.0.0.1 $share.local $share localhost" >/etc/hosts
+    : >/etc/resolv.conf
+
+    sed -i "s/^\[SHARE\]/[$share]/" "$SMB_CONF"
+    printf '%s\n%s\n' "$password" "$password" |
+        smbpasswd -c "$SMB_CONF" -a -s linuxdisk >"$ERRORS" 2>&1 ||
+        fail "cannot configure Samba: $(error_text)"
+    smbd -D -s "$SMB_CONF"
+    for _ in $(seq 50); do
+        nc -z 127.0.0.1 445 2>/dev/null && return
+        sleep 0.1
+    done
+    fail "Samba did not start"
+}
+
+prepare_system
+open_control_channel
+receive
+smb_password=$REPLY
+receive
+share_name=$REPLY
+
+[ -b "$DISK" ] || fail "the disk is not visible in the VM"
+[ "$(cat "/sys/block/${DISK##*/}/ro")" = 1 ] || fail "the disk is not write-protected"
+
+open_device "$DISK" "$SHARE_ROOT"
+[ "$mounted" -gt 0 ] || fail "$last_error"
+
+start_samba "$smb_password" "$share_name"
+send READY
+while [ "$REPLY" != STOP ]; do receive; done
+send BYE
+poweroff -f

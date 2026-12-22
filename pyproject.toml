@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "linuxdisk-for-mac"
+description = "Read Linux disks on Apple Silicon Macs, strictly read-only"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "JSroka7" }]
+keywords = ["macos", "apple-silicon", "ext4", "btrfs", "xfs", "luks", "lvm"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Filesystems",
+]
+dynamic = ["version"]
+
+[project.scripts]
+linuxdisk = "linuxdisk.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "linuxdisk.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+linuxdisk = ["open_device.pl", "guest/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]

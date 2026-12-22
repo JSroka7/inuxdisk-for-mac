@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install . ruff
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: perl -c src/linuxdisk/open_device.pl
+      # The integration tests need nested virtualization, which hosted runners lack.
+      - run: python -m unittest tests.test_disks tests.test_disk_server tests.test_qemu
